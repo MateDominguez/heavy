@@ -1,0 +1,5 @@
+# memory-policy (dotfiles): earlyoom is the last resort. It acts only when available RAM is under 5 % AND free swap
+# is under 10 % (both conditions are required). Before that, the kernel swaps, MemoryLow protects the desktop and
+# heavy-governor pauses batch jobs. No --sort-by-rss: the victim follows oom_score, so processes started by agents
+# (oom_score_adj 800, inherited from the claude CLI) go before the desktop. No --prefer java.
+EARLYOOM_ARGS="-m 5 -s 10 -r 0 -n --avoid (^|/)(claude|claude-desktop|gnome-shell|Hyprland|kitty|waybar|systemd|Xwayland)$"

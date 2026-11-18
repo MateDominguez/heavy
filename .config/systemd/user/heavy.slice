@@ -1,0 +1,8 @@
+[Unit]
+Description=Heavy batch work (gradle, pytest, local CI, Ghidra headless) run through heavy
+
+# No memory limits on purpose: a MemoryMax kills inside the slice. The desktop is protected with MemoryLow
+# (memory-policy package) and heavy-governor.service pauses and swaps out jobs when memory runs low.
+[Slice]
+CPUQuota=1000%
+CPUWeight=50

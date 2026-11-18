@@ -1,0 +1,6 @@
+[Unit]
+Description=Test slice for heavy (tiny caps), used by memory-policy/tests/test-heavy.sh
+
+[Slice]
+MemoryHigh=100M
+MemorySwapMax=1G

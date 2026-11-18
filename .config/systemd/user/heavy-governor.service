@@ -1,0 +1,11 @@
+[Unit]
+Description=heavy governor: pause heavy.slice jobs and swap them out under memory pressure instead of a kill
+
+[Service]
+Environment=HEAVY_GOVERNOR_PERSIST=1
+ExecStart=%h/.local/bin/heavy --governor
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

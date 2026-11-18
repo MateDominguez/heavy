@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Run a heavy batch command (gradle, pytest, local CI, Ghidra headless) in heavy.slice, so it slows down or pauses
+# under memory pressure instead of being killed, and the desktop stays usable.
+#
+# Layers (see README.md):
+#   1. Kernel protection: session.slice and the desktop app scopes have MemoryLow, so reclaim takes memory from
+#      unprotected cgroups (agents, heavy.slice) first. heavy.slice has no MemoryMax: no kill inside the slice.
+#   2. Admission (this script): a job starts when its estimated peak fits the free memory; a job that can never fit
+#      (estimate > RAM + swap - desktop protection) fails at once with exit 125 instead of running into a kill.
+#   3. Governor (`heavy --governor`, run by heavy-governor.service; started by a job as fallback): pauses cgroups of
+#      heavy.slice with the cgroup freezer when free memory gets low and sends their memory to swap with
+#      memory.reclaim, so a pause frees RAM. Resumes them when memory is back. Governs every cgroup in the slice,
+#      also ones started with `systemd-run --user --slice=heavy.slice` without this script.
+#   4. earlyoom: last resort, acts only when RAM and swap are both nearly exhausted.
+#
+# Governor rules, every HEAVY_SETTLE_S (20) s at most (emergency pauses do not wait):
+#   - MemAvailable < HEAVY_FREEZE_BELOW_GB (2.5) and 2+ cgroups running: pause the newest running one;
+#   - MemAvailable < HEAVY_EMERGENCY_GB (1.6) and 1 running: pause it (not sooner: resuming it would bring its
+#     memory back at once, and the lone job would only flip between paused and running);
+#   - MemAvailable > HEAVY_THAW_ABOVE_GB (4), or nothing running and MemAvailable > critical + 0.5 GB: resume the
+#     oldest paused one.
+# Caveat: wall-clock timeouts inside a paused job (JUnit @Timeout, HTTP clients) keep counting while it is paused.
+#
+# Estimates: the peak memory of every run is stored in HEAVY_HISTORY (~/.local/state/heavy/history.tsv) under a
+# key (HEAVY_KEY, default: command name plus its first non-option argument) and the input size (HEAVY_INPUT=<path>,
+# optional). The estimate for a run is the peak of the recorded run with the smallest input at least as big; for an
+# input bigger than any recorded, linear extrapolation from the biggest; with no input, the key's max peak.
+# `heavy --estimate` prints it in bytes (empty when unknown). HEAVY_MEM_GB overrides it. HEAVY_FORCE=1 skips the
+# never-fits check.
+#
+# Parallelism: up to HEAVY_MAX_SLOTS jobs (default 2) run at once. With no other job running, a job starts at once
+# (unless free memory is already critical). A job that would run beside others starts only when a slot is free,
+# MemAvailable - HEAVY_RESERVE_GB (2.5) covers its estimate (default HEAVY_MEM_GB 3) after subtracting what jobs
+# started in the last HEAVY_WARMUP_S (120) s have not used yet, and memory PSI some avg10 < HEAVY_MAX_PSI (10).
+#
+# HEAVY_PRIORITY=high: normal jobs yield while a high job waits, so the next start goes to it.
+# HEAVY_EXCLUSIVE=1: waits for every other job to end and runs alone (timing measurements). Implies high priority.
+# Nested calls (a heavy command calling heavy, e.g. a local CI script) run directly, without a slot.
+set -u
+SLICE=${HEAVY_SLICE:-heavy.slice}   # override only for tests
+STATE=${HEAVY_STATE_DIR:-/tmp/claude-heavy.d}
+OLD_LOCK=${HEAVY_OLD_LOCK:-/tmp/claude-heavy.lock}  # held by jobs started with the pre-2026-11-12 heavy (outside the slice)
+HISTORY=${HEAVY_HISTORY:-$HOME/.local/state/heavy/history.tsv}
+MAX_SLOTS=${HEAVY_MAX_SLOTS:-2}
+RESERVE_KB=$(awk -v g="${HEAVY_RESERVE_GB:-2.5}" 'BEGIN{printf "%d", g*1048576}')
+WARMUP_S=${HEAVY_WARMUP_S:-120}
+MAX_PSI=${HEAVY_MAX_PSI:-10}
+USER_CG=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service
+slice_path() {  # dashes nest slices: a-b.slice lives in a.slice/a-b.slice
+  local acc="" out="" part
+  local IFS=-
+  for part in ${1%.slice}; do acc=${acc:+$acc-}$part; out+="/$acc.slice"; done
+  printf '%s' "$out"
+}
+SLICE_CG=$USER_CG$(slice_path "$SLICE")
+gb_kb() { awk -v g="$1" 'BEGIN{printf "%d", g*1048576}'; }
+FREEZE_KB=$(gb_kb "${HEAVY_FREEZE_BELOW_GB:-2.5}")
+CRITICAL_KB=$(gb_kb "${HEAVY_CRITICAL_GB:-2}")
+EMERGENCY_KB=$(gb_kb "${HEAVY_EMERGENCY_GB:-1.6}")
+THAW_KB=$(gb_kb "${HEAVY_THAW_ABOVE_GB:-4}")
+SETTLE_S=${HEAVY_SETTLE_S:-20}
+mem_available_kb() { awk '/^MemAvailable:/{print $2}' /proc/meminfo; }
+
+job_key() {
+  if [[ -n ${HEAVY_KEY:-} ]]; then printf '%s' "$HEAVY_KEY"; return; fi
+  local k=${1##*/}
+  [[ -n ${2:-} && ${2:0:1} != - ]] && k="$k ${2##*/}"
+  printf '%s' "${k//$'\t'/ }"
+}
+input_bytes() {
+  [[ -n ${HEAVY_INPUT:-} && -e $HEAVY_INPUT ]] || { echo 0; return; }
+  du -sbL "$HEAVY_INPUT" 2>/dev/null | awk '{print $1+0}'
+}
+estimate() {  # key input_bytes -> peak estimate in bytes, empty when the key has no history
+  [[ -r $HISTORY ]] || return 0
+  awk -F'\t' -v k="$1" -v in_="$2" '
+    $2 != k { next }
+    { seen = 1; if ($4 > maxp) maxp = $4 }
+    in_ > 0 && $3 > 0 {
+      if ($3 >= in_ && (best == "" || $3 < best)) { best = $3; bestp = $4 }
+      if ($3 > big) { big = $3; bigp = $4 }
+    }
+    END {
+      if (!seen) exit
+      if (in_ > 0 && best != "") printf "%d\n", bestp
+      else if (in_ > 0 && big > 0) printf "%d\n", bigp * in_ / big
+      else printf "%d\n", maxp
+    }' "$HISTORY"
+}
+
+if [[ "${1:-}" == --estimate ]]; then
+  shift; estimate "$(job_key "$@")" "$(input_bytes)"; exit 0
+fi
+
+if [[ "${HEAVY_INSIDE:-}" == 1 ]] || grep -q "/$SLICE/" /proc/self/cgroup; then
+  exec "$@"
+fi
+
+mkdir -p "$STATE/jobs" "$STATE/prio"
+exclusive=${HEAVY_EXCLUSIVE:-0}
+priority=${HEAVY_PRIORITY:-normal}
+[[ $exclusive == 1 ]] && priority=high
+marker="$STATE/prio/$$"
+job="$STATE/jobs/$$"
+peakf="$STATE/jobs/.peak.$$"
+cleanup() { rm -f "$marker" "$job" "$peakf"; }
+trap cleanup EXIT
+
+live_files() {  # prints live entries of a pid-named dir, removing stale ones
+  local f
+  for f in "$1"/*; do
+    [[ -e $f ]] || continue
+    if kill -0 "${f##*/}" 2>/dev/null; then echo "$f"; else rm -f "$f"; fi
+  done
+}
+
+set_frozen() {  # unit 0|1
+  local verb=thaw; [[ $2 == 1 ]] && verb=freeze
+  systemctl --user "$verb" "$1" >/dev/null 2>&1 || echo "$2" > "$SLICE_CG/$1/cgroup.freeze" 2>/dev/null
+}
+
+slice_units() {  # cgroups directly in the slice, oldest first (start time from the job registry, else cgroup ctime)
+  local d u start f
+  declare -A reg=()
+  for f in $(live_files "$STATE/jobs"); do
+    read -r _ start _ u < "$f" && reg[$u]=$start
+  done
+  for d in "$SLICE_CG"/*.scope/ "$SLICE_CG"/*.service/; do
+    [[ -e $d/cgroup.freeze ]] || continue
+    u=${d%/}; u=${u##*/}
+    read -r _ < "$d/cgroup.procs" 2>/dev/null || continue   # cgroupfs files report size 0: read, not -s
+    echo "${reg[$u]:-$(stat -c %Z "$d")} $u"
+  done | sort -n | awk '{print $2}'
+}
+
+gov_log() {  # the file is on tmpfs (/tmp); the service also sends each line to journald via stdout
+  echo "$(date +%T) $*" >> "$STATE/governor.log"
+  [[ ${HEAVY_GOVERNOR_PERSIST:-0} == 1 ]] && echo "$*"
+  return 0
+}
+
+governor() {
+  local g idle=0 last=0 now avail u st running frozen ordered emergency
+  exec {g}>"$STATE/governor.lock"
+  flock -n "$g" || return 0
+  while :; do
+    mapfile -t ordered < <(slice_units)
+    if (( ${#ordered[@]} == 0 )); then
+      [[ ${HEAVY_GOVERNOR_PERSIST:-0} != 1 ]] && (( ++idle >= 5 )) && return 0
+      sleep 2; continue
+    fi
+    idle=0 running=() frozen=()
+    for u in "${ordered[@]}"; do
+      st=$(cat "$SLICE_CG/$u/cgroup.freeze" 2>/dev/null) || continue
+      if [[ $st == 1 ]]; then frozen+=("$u"); else running+=("$u"); fi
+    done
+    now=$(date +%s)
+    avail=$(mem_available_kb)
+    emergency=0; (( ${#running[@]} > 0 && avail < EMERGENCY_KB )) && emergency=1
+    if (( emergency == 1 )) || (( now - last >= SETTLE_S )); then
+      if (( emergency == 1 )) || (( ${#running[@]} > 1 && avail < FREEZE_KB )); then
+        u=${running[-1]}
+        set_frozen "$u" 1; last=$now
+        # A frozen cgroup keeps its memory; ask the kernel to swap it out so the pause frees RAM.
+        ( cat "$SLICE_CG/$u/memory.current" > "$SLICE_CG/$u/memory.reclaim" ) 2>/dev/null &
+        gov_log "paused $u: MemAvailable $((avail/1024)) MB"
+      elif (( ${#frozen[@]} > 0 )) && { (( avail > THAW_KB )) || (( ${#running[@]} == 0 && avail > CRITICAL_KB + 524288 )); }; then
+        set_frozen "${frozen[0]}" 0; last=$now
+        gov_log "resumed ${frozen[0]}: MemAvailable $((avail/1024)) MB"
+      fi
+    fi
+    sleep 2
+  done
+}
+
+# The governor is started from inside a job and inherits its HEAVY_PRIORITY: dispatch it before the
+# priority marker is written, or a long-lived governor would hold every normal job back.
+if [[ "${1:-}" == --governor ]]; then mkdir -p "$STATE"; governor; exit 0; fi
+
+key=$(job_key "$@")
+input=$(input_bytes)
+est=$(estimate "$key" "$input")
+if [[ -n ${HEAVY_MEM_GB:-} ]]; then MEM_KB=$(gb_kb "$HEAVY_MEM_GB")
+elif [[ -n $est ]]; then MEM_KB=$(( est / 1024 ))
+else MEM_KB=$(gb_kb 3); fi
+
+if [[ -n $est && ${HEAVY_FORCE:-0} != 1 ]]; then
+  total_kb=$(awk '/^(MemTotal|SwapTotal):/{s+=$2} END{print s}' /proc/meminfo)
+  protected_kb=$(cat "$USER_CG"/*/memory.low 2>/dev/null | awk '$1!="max"{s+=$1} END{printf "%d", s/1024}')
+  capacity_kb=$(( total_kb - protected_kb - RESERVE_KB ))
+  if (( est / 1024 > capacity_kb )); then
+    printf 'heavy: "%s" never fits: estimated peak %d MB (from %s), capacity %d MB (RAM + swap - %d MB desktop protection - %d MB reserve). HEAVY_FORCE=1 runs it anyway.\n' \
+      "$key" $((est/1048576)) "$HISTORY" $((capacity_kb/1024)) $((protected_kb/1024)) $((RESERVE_KB/1024)) >&2
+    exit 125
+  fi
+fi
+
+[[ $priority == high ]] && printf '%s\n' "$*" > "$marker"
+
+# Prints the reason this job cannot start now; prints nothing when it can.
+blocker() {
+  local jobs n now est start unit cur pending=0 avail psi
+  if ! flock -n "$OLD_LOCK" true 2>/dev/null; then echo "a job from the previous heavy is running"; return; fi
+  if [[ $priority != high ]] && live_files "$STATE/prio" | grep -q .; then echo "a high-priority job is waiting"; return; fi
+  mapfile -t jobs < <(live_files "$STATE/jobs")
+  n=${#jobs[@]}
+  if (( n > 0 )) && grep -qs '^exclusive' "${jobs[@]}"; then echo "an exclusive job is running"; return; fi
+  if [[ $exclusive == 1 ]] && (( n > 0 )); then echo "exclusive: waiting for $n job(s) to end"; return; fi
+  if (( n >= MAX_SLOTS )); then echo "all $MAX_SLOTS slots busy"; return; fi
+  now=$(date +%s)
+  for f in "${jobs[@]}"; do
+    read -r _ start est unit < "$f" || continue
+    (( now - start < WARMUP_S )) || continue
+    cur=$(( $(cat "$SLICE_CG/$unit/memory.current" 2>/dev/null || echo 0) / 1024 ))
+    (( est > cur )) && pending=$(( pending + est - cur ))
+  done
+  avail=$(mem_available_kb)
+  if (( n == 0 )); then  # alone: start at once; the governor pauses it if memory gets critical
+    if (( avail <= CRITICAL_KB + 524288 )); then
+      echo "free memory is critical: $((avail/1024)) MB available"; fi
+    return
+  fi
+  if (( avail - RESERVE_KB - pending < MEM_KB )); then
+    printf 'not enough free memory: %d MB available, %d MB reserved for the desktop, %d MB promised to starting jobs, %d MB needed\n' \
+      $((avail/1024)) $((RESERVE_KB/1024)) $((pending/1024)) $((MEM_KB/1024)); return
+  fi
+  psi=$(awk '/^some/{split($2,a,"="); printf "%d", a[2]}' /proc/pressure/memory)
+  if (( psi >= MAX_PSI )); then echo "memory pressure is high (PSI some avg10=$psi)"; return; fi
+}
+
+unit="heavy-$$-$(date +%s%N | tail -c 7).scope"
+last_msg="" last_print=0
+while :; do
+  exec {admit}>"$STATE/admit.lock"
+  flock "$admit"
+  reason=$(blocker)
+  if [[ -z $reason ]]; then
+    printf '%s %s %s %s\n' "$([[ $exclusive == 1 ]] && echo exclusive || echo shared)" "$(date +%s)" "$MEM_KB" "$unit" > "$job"
+    exec {admit}>&-
+    break
+  fi
+  exec {admit}>&-
+  now=$(date +%s)
+  if [[ $reason != "$last_msg" ]] || (( now - last_print >= 60 )); then
+    echo "heavy: waiting, $reason" >&2; last_msg=$reason; last_print=$now
+  fi
+  sleep 2
+done
+rm -f "$marker"
+
+# Fallback: start a governor if the service is not running (it exits by itself when no job is left).
+if flock -n "$STATE/governor.lock" true; then
+  setsid nohup "$0" --governor >/dev/null 2>&1 < /dev/null &
+fi
+# Report pauses of this job and track its peak memory (the scope's cgroup is gone once the command exits).
+(
+  was=0 best=0
+  while sleep 1; do
+    [[ -e $job ]] || exit 0
+    # Peak = resident + swapped: a job held at MemoryHigh or paused and swapped out still needs all of it.
+    # memory.peak catches resident spikes between samples; current + swap.current covers what went to swap.
+    if read -r rp < "$SLICE_CG/$unit/memory.peak" 2>/dev/null; then
+      read -r rc_ < "$SLICE_CG/$unit/memory.current"; read -r sc < "$SLICE_CG/$unit/memory.swap.current"
+      tot=$(( rc_ + sc )); (( rp > tot )) && tot=$rp; (( tot > best )) && best=$tot && echo "$best" > "$peakf"
+    fi
+    now_st=$(cat "$SLICE_CG/$unit/cgroup.freeze" 2>/dev/null) || continue
+    if [[ $now_st != "$was" ]]; then
+      if [[ $now_st == 1 ]]; then echo "heavy: paused, low free memory (resumes by itself)" >&2
+      else echo "heavy: resumed" >&2; fi
+      was=$now_st
+    fi
+  done
+) &
+watcher=$!
+
+kills_before=$(awk '/^oom_kill /{print $2}' "$SLICE_CG/memory.events" 2>/dev/null || echo 0)
+HEAVY_INSIDE=1 systemd-run --user --scope --quiet --collect --slice="$SLICE" --unit="$unit" "$@"
+rc=$?
+kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
+peak=$(cat "$peakf" 2>/dev/null || echo 0)
+if (( ${peak:-0} > 0 )); then
+  mkdir -p "${HISTORY%/*}"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$key" "$input" "$peak" "$rc" >> "$HISTORY"
+fi
+kills_after=$(awk '/^oom_kill /{print $2}' "$SLICE_CG/memory.events" 2>/dev/null || echo 0)
+if (( kills_after > kills_before )) || (( rc == 137 )); then
+  echo "heavy: exit $rc, a process in $SLICE was killed for memory, not a test failure" >&2
+elif (( rc == 143 )); then
+  echo "heavy: exit 143 (SIGTERM): if no test reported a failure, earlyoom probably killed it for memory" >&2
+fi
+exit $rc

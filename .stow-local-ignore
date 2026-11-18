@@ -1,0 +1,4 @@
+^/README.*
+^/tests
+^/system
+^/install-system\.sh
