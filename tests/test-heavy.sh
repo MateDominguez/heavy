@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Tests for ~/.claude/bin/heavy with dummy workloads (sleep, a small allocator). Never runs Gradle.
+# Tests for heavy with dummy workloads (sleep, a small allocator). Never runs Gradle.
 # usage: test-heavy.sh [path-to-heavy]
-H=${1:-$HOME/.claude/bin/heavy}
+H=${1:-$HOME/.local/bin/heavy}
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export HEAVY_STATE_DIR=$T/state HEAVY_OLD_LOCK=$T/old.lock HEAVY_HISTORY=$T/history.tsv HEAVY_MEM_GB=0.1 HEAVY_RESERVE_GB=0 HEAVY_MAX_PSI=1000
 fail=0
@@ -129,8 +129,11 @@ HEAVY_EMERGENCY_GB=100000 "$H" --governor & gov=$!
 sleep 1
 HEAVY_CRITICAL_GB=0 "$H" python3 -c 'import os,time; b=bytearray(os.urandom(150<<20)); time.sleep(60)' 2>/dev/null & sleep 8
 u=$(awk '{print $4}' "$HEAVY_STATE_DIR"/jobs/* | head -1)
-cur=$(( $(cat $CG/$u/memory.current 2>/dev/null || echo 999999999) >> 20 ))
-check "frozen 150 MB job keeps under 40 MB resident after reclaim (${cur} MB)" "[[ \$(cat $CG/$u/cgroup.freeze) == 1 ]] && (( cur < 40 ))"
+# Resident anon memory, not memory.current: with zswap, swapped pages stay in a compressed pool in RAM that is
+# charged to the cgroup, and random data does not compress. The check is that reclaim moved the pages to swap.
+anon=$(( $(awk '$1=="anon"{print $2}' $CG/$u/memory.stat 2>/dev/null || echo 999999999) >> 20 ))
+swp=$(( $(cat $CG/$u/memory.swap.current 2>/dev/null || echo 0) >> 20 ))
+check "frozen 150 MB job: reclaim moves its pages to swap (anon ${anon} MB, swap ${swp} MB)" "[[ \$(cat $CG/$u/cgroup.freeze) == 1 ]] && (( anon < 40 && swp >= 100 ))"
 systemctl --user kill --signal=SIGKILL "$u"; wait $!
 kill "$gov" 2>/dev/null; wait "$gov" 2>/dev/null
 
